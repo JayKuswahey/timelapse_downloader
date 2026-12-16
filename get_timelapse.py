@@ -357,9 +357,14 @@ def main():
             f.write(name + '\n')
 
     async def download_and_process(printer):
-        """Check one printer and handle its videos. Returns an error message, or None."""
+        """Check one printer and handle its videos. Returns an error message, or None.
+
+        A failed download or Telegram upload doesn't stop the other videos: the error is
+        collected and returned at the end, so the status endpoint reports the pass as failed.
+        """
         name = printer['name']
         label = f'[{name}] ' if name else ''
+        errors = []
         out_dir = os.path.join(args.out, printer['subdir']) if printer['subdir'] else args.out
         processed_path = os.path.join(out_dir, '.processed')
         ftp = None
@@ -475,11 +480,15 @@ def main():
                             try:
                                 ftp.retrbinary(f'RETR /timelapse/{item["name"]}', callback)
                             except all_errors as ex:
-                                print(f"FTP error during file download: {ex}")
+                                msg = f"{label}FTP error during download of {item['name']}: {ex}"
+                                print(msg)
+                                errors.append(msg)
                                 continue
                     print(f'File downloaded: {local_filename}')
                 except Exception as e:
-                    print(f"Error writing file {local_filename}: {e}")
+                    msg = f"{label}Error writing file {local_filename}: {e}"
+                    print(msg)
+                    errors.append(msg)
                     continue
 
                 # Check video duration before any processing
@@ -560,7 +569,9 @@ def main():
                 # Only a failed Telegram upload is retried: the video stays on the printer
                 # and off the watch list, so the next watch pass (or run) finds it again.
                 if upload_success is False:
-                    print(f'{label}Upload failed: remote file kept for a retry: /timelapse/{item["name"]}')
+                    msg = f'{label}Telegram upload failed for {item["name"]}; remote file kept for a retry'
+                    print(msg)
+                    errors.append(msg)
                 else:
                     mark_processed(processed_path, item['name'])
                     delete_remote(item)
@@ -571,7 +582,7 @@ def main():
         except Exception as ex:
             msg = f"{label}General error in download_and_process: {ex}"
             print(msg)
-            return msg
+            return '; '.join(errors + [msg])
         finally:
             if ftp is not None:
                 try:
@@ -591,7 +602,7 @@ def main():
                         pass
                     except Exception:
                         pass
-        return None
+        return '; '.join(errors) or None
 
     async def check_all_printers():
         """One pass over all printers, one after another. A printer that fails is logged and

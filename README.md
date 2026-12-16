@@ -122,7 +122,9 @@ python3 get_timelapse.py [options]
   for external monitoring (Uptime Kuma, Prometheus blackbox, etc.).
   Returns JSON `{state, last_check, last_success, last_error, current_file, current_printer}`
   where `state` is `starting | idle | working | error`. HTTP status is
-  **200** normally and **503** when the last cycle errored, so a plain
+  **200** normally and **503** when the last cycle errored (a printer
+  unreachable, a failed download or a failed Telegram upload; `last_error`
+  lists them), so a plain
   status-code monitor is sufficient (no JSON parsing required). Off by
   default. Listens on `127.0.0.1` only, so the monitor has to run on the
   same machine.
