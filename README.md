@@ -14,7 +14,7 @@ A Python tool to automate downloading, upscaling, and making streamable timelaps
 - **Flexible Selection:** Download the latest or all available timelapse videos.
 - **Watch Mode:** Continuously checks for new videos every 60 seconds and downloads them automatically.
 - **Automatic Conversion:** By default, slows the video down to half speed (keeping every frame) and re-encodes it to a streamable H.264 MP4 on the CPU, which plays on practically every device. Use `--h265` for H.265/HEVC, `--gpu` for NVIDIA GPU encoding and `--upscale` for 1080p.
-- **Clean-Up:** Deletes remote files after download (unless `--do-not-delete`), and local files after a successful Telegram upload (unless `--keep-after-upload`).
+- **Clean-Up:** Deletes the video from the printer once it's fully handled (downloaded, converted and uploaded; unless `--do-not-delete`), and local files after a successful Telegram upload (unless `--keep-after-upload`). After a failed upload, the video stays on the printer so it can be retried.
 - **Configurable:** Printer credentials are stored in a config file, not in the script.
 - **Organized Output:** Stores videos in a `timelapse` subfolder by default.
 
@@ -87,7 +87,7 @@ python3 get_timelapse.py [options]
   Output directory to save downloaded videos (default: ./timelapse).
 
 - `--do-not-delete`  
-  Do not delete remote file(s) after download. Also works with `--watch` (see below).
+  Do not delete remote file(s) from the printer. Without this flag, a video is deleted only once it's fully handled. Also works with `--watch` (see below).
 
 - `--watch`  
   Continuously check for new timelapse files every 60 seconds and download them. See [Watch mode](#watch-mode).
@@ -145,11 +145,11 @@ python3 get_timelapse.py --h265 --gpu
 
 - **First start** (no `.processed` yet): only the newest video is processed; the older ones on the printer are listed as handled.
 - **After that:** every video that isn't on the list is processed, oldest first, including ones that finished while the script wasn't running.
-- **Failed Telegram upload:** the video isn't listed, so the next pass tries again.
+- **Failed Telegram upload:** the video stays on the printer and isn't listed, so the next pass tries again.
 - **One-off runs** (without `--watch`) don't read or write the list, so a test run can fetch the same video again.
 
 > [!WARNING]
-> If the Telegram upload keeps failing (for example because of a wrong bot token or channel ID) while you use `--do-not-delete`, the video never goes on the list. Every 60 seconds the script downloads and converts the same video again, and the log shows the failed upload each time. Fix the Telegram settings in `config.json`, or stop the script, until the upload works.
+> If the Telegram upload keeps failing (for example because of a wrong bot token or channel ID), the video stays on the printer and never goes on the list. Every 60 seconds the script downloads and converts the same video again, and the log shows the failed upload each time. Fix the Telegram settings in `config.json`, or stop the script, until the upload works.
 
 Delete `.processed` to start over.
 

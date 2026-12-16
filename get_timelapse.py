@@ -331,9 +331,38 @@ def main():
             else:
                 total_pbar = None
 
+            def delete_remote(item):
+                """Delete a handled video and its thumbnail from the printer, unless --do-not-delete.
+
+                Called only once the video is fully handled, so a failed upload can be retried.
+                Errors (for example a connection the printer closed during a long encode) are
+                logged and otherwise ignored.
+                """
+                video_file_ftp_path = f'/timelapse/{item["name"]}'
+                if args.do_not_delete:
+                    print(f'Remote file retained: {video_file_ftp_path}')
+                    return
+                try:
+                    ftp.delete(video_file_ftp_path)
+                    print(f'Remote file deleted: {video_file_ftp_path}')
+                except all_errors as e:
+                    print(f'Failed to delete remote file {video_file_ftp_path}: {e}\n')
+                    return
+
+                video_base_name = get_base_name(item['name'])
+                thumbnail_names = [tn['name'] for tn in tltndirlist if get_base_name(tn['name']) == video_base_name]
+                if not thumbnail_names:
+                    print(f'No corresponding remote thumbnail found for base name {video_base_name} to delete.\n')
+                    return
+                thumbnail_ftp_path = f'/timelapse/thumbnail/{thumbnail_names[0]}'
+                try:
+                    ftp.delete(thumbnail_ftp_path)
+                    print(f'Remote thumbnail deleted: {thumbnail_ftp_path}\n')
+                except all_errors as e:
+                    print(f'Failed to delete remote thumbnail {thumbnail_ftp_path}: {e}\n')
+
             for item in files_to_download:
                 print(f'Processing: {item["name"]}')
-                should_delete_remote_file = True
                 local_filename = os.path.join(out_dir, item["name"])
                 file_size = item["size"]
                 try:
@@ -364,51 +393,7 @@ def main():
                 if duration < 1.0:
                     print(f"Skipping processing: {local_filename} is too short ({duration:.2f}s)")
                     print(f'Local file retained: {local_filename}')
-                    should_delete_remote_file = True
-                    upload_filename = None
-                    short_file_skipped = True
-                else:
-                    short_file_skipped = False
-
-                video_file_ftp_path = f'/timelapse/{item["name"]}'
-                
-                # Delete remote files by default; use --do-not-delete to prevent deletion.
-                if args.do_not_delete:
-                    deleted_video_successfully = False
-                    should_delete_remote_file = False
-                    
-                # Attempt to delete remote file if conditions are met
-                if should_delete_remote_file:
-                    try:
-                        ftp.delete(video_file_ftp_path)
-                        print(f'Remote file deleted: {video_file_ftp_path}')
-                        deleted_video_successfully = True
-                    except all_errors as e:
-                        print(f'Failed to delete remote file {video_file_ftp_path}: {e}\n')
-                        deleted_video_successfully = False
-                else:
-                    print(f'Remote file retained: {video_file_ftp_path}')
-                    deleted_video_successfully = False
-
-                if deleted_video_successfully:
-                    video_base_name = get_base_name(item['name'])
-                    thumbnail_to_delete_full_name = None
-                    for tn_item_detail in tltndirlist:
-                        if get_base_name(tn_item_detail['name']) == video_base_name:
-                            thumbnail_to_delete_full_name = tn_item_detail['name']
-                            break
-                    
-                    if thumbnail_to_delete_full_name:
-                        thumbnail_ftp_path = f'/timelapse/thumbnail/{thumbnail_to_delete_full_name}'
-                        try:
-                            ftp.delete(thumbnail_ftp_path)
-                            print(f'Remote thumbnail deleted: {thumbnail_ftp_path}\n')
-                        except all_errors as e:
-                            print(f'Failed to delete remote thumbnail {thumbnail_ftp_path}: {e}\n')
-                    else:
-                        print(f'No corresponding remote thumbnail found for base name {video_base_name} to delete.\n')
-
-                if short_file_skipped:
+                    delete_remote(item)
                     mark_processed(item['name'])
                     continue
 
@@ -462,9 +447,13 @@ def main():
                                 print(f"Error during cleanup: {e}")
                         print(f'Uploaded and cleaned up: {upload_filename}')
 
-                # Only a failed Telegram upload is retried on the next watch pass.
-                if upload_success is not False:
+                # Only a failed Telegram upload is retried: the video stays on the printer
+                # and off the watch list, so the next watch pass (or run) finds it again.
+                if upload_success is False:
+                    print(f'Upload failed: remote file kept for a retry: /timelapse/{item["name"]}')
+                else:
                     mark_processed(item['name'])
+                    delete_remote(item)
 
             if total_pbar:
                 total_pbar.close()
