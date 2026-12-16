@@ -13,8 +13,8 @@ A Python tool to automate downloading, upscaling, and making streamable timelaps
 - **Secure Download:** Downloads timelapse videos from your Bambu printer using FTPS.
 - **Flexible Selection:** Download the latest or all available timelapse videos.
 - **Watch Mode:** Continuously checks for new videos every 60 seconds and downloads them automatically.
-- **Automatic Conversion:** By default, upscales videos to 1080p and makes them streamable using ffmpeg with NVIDIA GPU acceleration, or CPU-only mode with `--no-gpu`.
-- **Clean-Up:** Deletes remote files after download and deletes original files after successful conversion.
+- **Automatic Conversion:** By default, slows the video down to half speed (keeping every frame) and re-encodes it to a streamable H.264 MP4 on the CPU, which plays on practically every device. Use `--h265` for H.265/HEVC, `--gpu` for NVIDIA GPU encoding and `--upscale` for 1080p.
+- **Clean-Up:** Deletes remote files after download (unless `--do-not-delete`), and local files after a successful Telegram upload (unless `--keep-after-upload`).
 - **Configurable:** Printer credentials are stored in a config file, not in the script.
 - **Organized Output:** Stores videos in a `timelapse` subfolder by default.
 
@@ -22,21 +22,33 @@ A Python tool to automate downloading, upscaling, and making streamable timelaps
 
 ## Requirements
 
-- Python 3.7+
-- tqdm
-- ffmpeg (with NVIDIA GPU support and `hevc_nvenc`) or just CPU (see `--no-gpu` option)
+- Python 3.10+
+- tqdm and python-telegram-bot (see `requirements.txt`)
+- ffmpeg and ffprobe (with `libx264`; `libx265` for `--h265`; an NVIDIA GPU with NVENC only for `--gpu`)
 - Bambu printer with FTP access
 
 ---
 
 ## Installation
 
-Install Python dependencies with pip:
+Install Python dependencies with pip, through the same Python you run the script with:
 ```bash
-pip install -r requirements.txt
+python3 -m pip install -r requirements.txt
 ```
 
-You also need ffmpeg with NVIDIA GPU support (see [ffmpeg docs](https://ffmpeg.org/)).
+You also need ffmpeg (see [ffmpeg docs](https://ffmpeg.org/)). NVIDIA GPU support is only needed for `--gpu`.
+
+### Windows
+
+> [!NOTE]
+> Untested: the Windows steps below are an educated guess, not a verified setup.
+
+On Windows, `python3` often opens the Microsoft Store instead of running Python. Use the `py` launcher instead of `python3` in every command in this README, for example:
+```bat
+py -m pip install -r requirements.txt
+py get_timelapse.py --watch
+```
+`run_me.sh` is a shell script and doesn't run on Windows without WSL or Git Bash; run the `py` command above instead.
 
 ---
 
@@ -53,14 +65,14 @@ You also need ffmpeg with NVIDIA GPU support (see [ffmpeg docs](https://ffmpeg.o
      }
      ```
 
-3. **Ensure ffmpeg is installed with NVIDIA GPU support.**
+3. **Ensure ffmpeg is installed** (with NVIDIA GPU support only if you want `--gpu`).
 
 ---
 
 ## Usage
 
 ```bash
-python get_timelapse.py [options]
+python3 get_timelapse.py [options]
 ```
 
 ### Options
@@ -75,60 +87,98 @@ python get_timelapse.py [options]
   Output directory to save downloaded videos (default: ./timelapse).
 
 - `--do-not-delete`  
-  Do not delete remote file(s) after download (ignored in --watch mode).
+  Do not delete remote file(s) after download. Also works with `--watch` (see below).
 
 - `--watch`  
-  Continuously check for new timelapse files every 60 seconds and download them.
+  Continuously check for new timelapse files every 60 seconds and download them. See [Watch mode](#watch-mode).
 
 - `--no-make-streamable`  
-  Do **not** convert videos to streamable 1080p using ffmpeg (by default, conversion is ON).
+  Do **not** re-encode videos into a streamable MP4 (by default, conversion is ON).
 
-- `--no-gpu`  
-  Force CPU-only processing for video conversion (useful if you do not have an NVIDIA GPU; uses libx265 instead of hevc_nvenc).
+- `--h265`  
+  Encode as H.265/HEVC instead of H.264. Files are smaller, but some players (Firefox, some Telegram clients) can't play them.
+
+- `--gpu`  
+  Encode on an NVIDIA GPU (`h264_nvenc`, or `hevc_nvenc` with `--h265`) instead of the CPU. The CPU is the default.
+
+- `--upscale`  
+  Scale to 1080p while converting. This makes files bigger, not sharper.
+
+- `--speed <factor>`  
+  Playback speed of the converted video (default: `0.5`). `0.5` plays at half speed (twice as long), `1` keeps the original speed, `2` plays at double speed. Below 1, every frame is kept, so motion stays smooth; above 1, frames are dropped to keep the frame rate. Slower videos are longer and bigger, which counts towards the ~49 MB Telegram limit.
+
+- `--keep-after-upload`  
+  Keep the files after a successful Telegram upload.
 
 ### Example Commands
 
 Download the latest timelapse and make it streamable (default):
 ```bash
-python get_timelapse.py
+python3 get_timelapse.py
 ```
 
 Download all timelapses and keep the originals on the printer:
 ```bash
-python get_timelapse.py --all --do_not_delete
+python3 get_timelapse.py --all --do-not-delete
 ```
 
 Download to a specific folder, convert to streamable, and run in watch mode:
 ```bash
-python get_timelapse.py --all --watch --out /path/to/folder
+python3 get_timelapse.py --all --watch --out /path/to/folder
 ```
 
 Download without conversion:
 ```bash
-python get_timelapse.py --no-make-streamable
+python3 get_timelapse.py --no-make-streamable
 ```
 
-Download and convert using CPU only (no NVIDIA GPU required):
+Download and convert to H.265 on an NVIDIA GPU:
 ```bash
-python get_timelapse.py --no-gpu
+python3 get_timelapse.py --h265 --gpu
 ```
+
+---
+
+## Watch mode
+
+`--watch` keeps a list of the videos it has handled in `.processed` inside the output folder, so it never processes the same video twice, also after a restart. That matters with `--do-not-delete`, where the videos stay on the printer (for example so Home Assistant can fetch them too).
+
+- **First start** (no `.processed` yet): only the newest video is processed; the older ones on the printer are listed as handled.
+- **After that:** every video that isn't on the list is processed, oldest first, including ones that finished while the script wasn't running.
+- **Failed Telegram upload:** the video isn't listed, so the next pass tries again.
+- **One-off runs** (without `--watch`) don't read or write the list, so a test run can fetch the same video again.
+
+> [!WARNING]
+> If the Telegram upload keeps failing (for example because of a wrong bot token or channel ID) while you use `--do-not-delete`, the video never goes on the list. Every 60 seconds the script downloads and converts the same video again, and the log shows the failed upload each time. Fix the Telegram settings in `config.json`, or stop the script, until the upload works.
+
+Delete `.processed` to start over.
 
 ---
 
 ## ffmpeg Conversion
 
-By default, after download, each video is converted to a streamable 1080p MP4 using your NVIDIA GPU. If you use `--no-gpu`, conversion will use CPU (libx265) instead.
+By default, after download, each video is re-encoded on the CPU to an H.264 MP4 at constant quality (CRF 23). The colour format is standard `yuv420p` and the index is at the start of the file, so playback can start while it loads:
 
 ```bash
-ffmpeg -y -hwaccel cuda -i input.mp4 -vf scale=1920:1080 -c:v hevc_nvenc -preset p7 -tune hq -b:v 15M -tag:v hvc1 -video_track_timescale 90000 output_streamable.mp4
+ffmpeg -y -i input.avi -vf setpts=<1 / speed>*PTS,scale=out_range=tv,format=yuv420p -c:v libx264 -preset slow -crf 23 -movflags +faststart -video_track_timescale 90000 output_streamable.mp4
 ```
 
-**CPU-only example (with --no-gpu):**
-```bash
-ffmpeg -y -i input.mp4 -vf scale=1920:1080 -c:v libx265 -preset slow -b:v 15M -tag:v hvc1 -video_track_timescale 90000 output_streamable.mp4
-```
+`--h265` uses `libx265 -crf 28` and adds `-tag:v hvc1` for Apple devices. `--gpu` uses `-hwaccel cuda` with `h264_nvenc` (or `hevc_nvenc`) at `-rc vbr -cq 23` (28 for H.265). Lower CRF/CQ numbers give better quality and bigger files.
 
-The original file is deleted after successful conversion.
+The original and the converted file are deleted after a successful Telegram upload, unless you use `--keep-after-upload`. Without Telegram, both are kept.
+
+### Hardware encoding: NVIDIA only
+
+`--gpu` only supports NVIDIA cards (NVENC with CUDA decoding). Other hardware encoders are not supported:
+
+| Hardware | ffmpeg encoder | Supported |
+|---|---|---|
+| NVIDIA | `h264_nvenc` / `hevc_nvenc` | Yes, with `--gpu` |
+| Intel iGPU/Arc | `h264_qsv` (Windows/Linux), `h264_vaapi` (Linux) | No |
+| AMD | `h264_amf` (Windows), `h264_vaapi` (Linux) | No |
+| Apple Silicon/Mac | `h264_videotoolbox` | No |
+
+On other hardware, leave out `--gpu`: the default CPU encoder works everywhere. A timelapse is short (one frame per layer), so the CPU usually finishes within seconds to a minute. Hardware encoders are faster but give slightly worse quality at the same file size. Each one needs its own options, so supporting them would mean replacing `--gpu` with something like `--hwenc nvenc|qsv|vaapi|videotoolbox`.
 
 ---
 
@@ -162,7 +212,7 @@ If not set, Telegram upload is skipped.
 ## Notes
 
 - Ensure your printer’s FTP server is accessible and credentials are correct (set in `config.json`).
-- ffmpeg with NVIDIA GPU support is required for conversion (see [ffmpeg docs](https://ffmpeg.org/)).
+- ffmpeg is required for conversion (see [ffmpeg docs](https://ffmpeg.org/)); NVIDIA GPU support only for `--gpu`.
 - The script creates a `timelapse` folder for output by default.
 
 ---

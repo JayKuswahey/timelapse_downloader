@@ -117,12 +117,55 @@ def get_video_duration(filename):
         print(f"Could not determine video duration for {filename}: {e}")
         return 999.0
 
+def positive_float(value):
+    """argparse type: a float above 0."""
+    number = float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f'must be above 0, got {value}')
+    return number
+
+def build_ffmpeg_cmd(input_file, output_file, speed=1.0, scale_filter='', h265=False, gpu=False):
+    """Build the ffmpeg command for the streamable MP4.
+
+    speed is the playback speed: 0.5 plays at half speed (twice as long), 2.0 at double speed.
+    It stretches the timestamps (setpts) and keeps every frame, so motion stays smooth.
+    Defaults: H.264 (libx264) on the CPU, which plays on practically every device.
+    h265=True switches to H.265/HEVC (smaller files, patchier playback support).
+    gpu=True uses NVIDIA NVENC with CUDA decoding instead of the CPU encoder.
+    Quality-based rate control (CRF / CQ) is used instead of a fixed bitrate.
+    """
+    cmd = ['ffmpeg', '-y']
+    if gpu:
+        cmd += ['-hwaccel', 'cuda']
+    # The printer records full-range MJPEG (yuvj420p); convert to standard TV-range yuv420p,
+    # the colour format every player supports.
+    cmd += ['-i', input_file, '-vf', f'setpts={1 / speed:g}*PTS{scale_filter},scale=out_range=tv,format=yuv420p']
+
+    if h265:
+        if gpu:
+            cmd += ['-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-rc', 'vbr', '-cq', '28', '-b:v', '0']
+        else:
+            cmd += ['-c:v', 'libx265', '-preset', 'slow', '-crf', '28']
+        cmd += ['-tag:v', 'hvc1']  # Needed for playback on Apple devices
+    else:
+        if gpu:
+            cmd += ['-c:v', 'h264_nvenc', '-preset', 'p7', '-tune', 'hq', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
+        else:
+            cmd += ['-c:v', 'libx264', '-preset', 'slow', '-crf', '23']
+
+    cmd += [
+        '-movflags', '+faststart',    # Index at the start, so playback starts while loading
+        '-video_track_timescale', '90000',
+        output_file
+    ]
+    return cmd
+
 async def try_telegram_upload(config, file_path, caption=None):
     bot_token = config.get('telegram_bot_token')
     channel_id = config.get('telegram_channel_id')
     if not bot_token or not channel_id:
         print("Telegram upload skipped: Missing bot token or channel ID")
-        return False
+        return None  # Not configured: skipped, not failed
     
     # Validate file exists and is not empty
     if not os.path.exists(file_path):
@@ -134,9 +177,9 @@ async def try_telegram_upload(config, file_path, caption=None):
         return False
     
     try:
-        bot = Bot(token=bot_token)
-        with open(file_path, 'rb') as vid:
-            await bot.send_video(chat_id=channel_id, video=vid, supports_streaming=True, caption=caption)
+        async with Bot(token=bot_token) as bot:
+            with open(file_path, 'rb') as vid:
+                await bot.send_video(chat_id=channel_id, video=vid, supports_streaming=True, caption=caption)
         print(f'Successfully uploaded to Telegram: {channel_id}')
         return True
     except TelegramError as e:
@@ -152,13 +195,18 @@ def main():
     default_timelapse_dir = os.path.join(os.path.dirname(__file__), 'timelapse')
     parser.add_argument('--out', default=default_timelapse_dir, help='Output folder to save videos (default: ./timelapse)')
     parser.add_argument('--watch', action='store_true', help='Continuously check every 60s and download new files')
-    parser.add_argument('--no-make-streamable', action='store_true', help='Do NOT use ffmpeg+NVIDIA to upscale to 1080p and make streamable (default is ON)')
-    parser.add_argument('--upscale', action='store_true', help='Upscale to 1080p when creating streamable file (uses GPU if available). Off by default.')
+    parser.add_argument('--no-make-streamable', action='store_true', help='Do NOT re-encode with ffmpeg into a streamable MP4 (default is ON)')
+    parser.add_argument('--upscale', action='store_true', help='Upscale to 1080p when creating streamable file. Off by default.')
     parser.add_argument('--keep-after-upload', action='store_true', help='Keep streamable file after Telegram upload (default: delete after upload)')
-    parser.add_argument('--no-gpu', action='store_true', help='Force CPU-only processing (no NVIDIA GPU required)')
-    parser.add_argument('--speed', type=float, default=0.3, help='Adjust video speed (e.g., 0.5 for half speed, 2.0 for double speed). Default is 0.3 (slower speed).')
+    parser.add_argument('--h265', action='store_true', help='Encode as H.265/HEVC instead of H.264 (smaller files, but not every player supports it)')
+    parser.add_argument('--gpu', action='store_true', help='Encode on an NVIDIA GPU (NVENC + CUDA) instead of the CPU (default: CPU)')
+    # Old flag, kept so existing commands keep working: CPU is the default now.
+    parser.add_argument('--no-gpu', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--speed', type=positive_float, default=0.5, help='Playback speed of the converted video, keeping every frame (e.g. 0.5 for half speed, 2.0 for double speed). Default is 0.5.')
     parser.add_argument('--test', action='store_true', help='Run test mode: process and upload test_video.avi')
     args = parser.parse_args()
+    if args.gpu and args.no_gpu:
+        parser.error('--gpu and --no-gpu cannot be used together')
 
     # Test mode implementation
     if args.test:
@@ -179,36 +227,10 @@ def main():
         # Process video
         streamable_filename = os.path.splitext(test_video)[0] + '_streamable.mp4'
         
-        # Calculate original FPS
-        original_fps = float(subprocess.check_output([
-            'ffprobe', '-v', 'error', 
-            '-select_streams', 'v:0', 
-            '-count_packets', 
-            '-show_entries', 'stream=r_frame_rate', 
-            '-of', 'csv=p=0', 
-            test_video
-        ], text=True).strip().split('/')[0])
-        
-        # Adjust frame selection to maintain video quality while reducing frame count
-        target_fps = max(1, original_fps * args.speed)
-        
-        if args.no_gpu:
-            ffmpeg_cmd = [
-                'ffmpeg', '-y', '-i', test_video,
-                '-vf', f'fps={target_fps},scale=1920:1080',
-                '-c:v', 'libx265', '-preset', 'slow', '-b:v', '5M',
-                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                streamable_filename
-            ]
-        else:
-            ffmpeg_cmd = [
-                'ffmpeg', '-y', '-hwaccel', 'cuda', '-i', test_video,
-                '-vf', f'fps={target_fps}',
-                '-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-b:v', '5M',
-                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                streamable_filename
-            ]
-        
+        scale_filter = ',scale=1920:1080' if args.upscale else ''
+        ffmpeg_cmd = build_ffmpeg_cmd(test_video, streamable_filename, speed=args.speed,
+                                      scale_filter=scale_filter, h265=args.h265, gpu=args.gpu)
+
         try:
             subprocess.run(ffmpeg_cmd, check=True)
             print(f'Created streamable video at {streamable_filename} (speed: {args.speed}x)')
@@ -229,6 +251,23 @@ def main():
 
     out_dir = args.out
     os.makedirs(out_dir, exist_ok=True)
+
+    # Watch mode keeps a list of handled videos, so a video that stays on the printer
+    # (--do-not-delete) is not processed again, also after a restart. One-off runs
+    # neither read nor write it, so a test run can fetch the same video again.
+    processed_path = os.path.join(out_dir, '.processed')
+
+    def load_processed():
+        if not os.path.exists(processed_path):
+            return None
+        with open(processed_path, 'r') as f:
+            return {line.strip() for line in f if line.strip()}
+
+    def mark_processed(name):
+        if not args.watch:
+            return
+        with open(processed_path, 'a') as f:
+            f.write(name + '\n')
 
     async def download_and_process():
         ftp = None
@@ -269,7 +308,22 @@ def main():
                 return False
 
             matching_files.sort(key=lambda x: parse_date(x) or datetime.min, reverse=True)
-            files_to_download = [matching_files[0]] if not args.all else matching_files
+            if args.watch:
+                processed = load_processed()
+                if processed is None:
+                    # First start: handle only the newest video, list the older ones as done.
+                    files_to_download = [matching_files[0]]
+                    for older in matching_files[1:]:
+                        mark_processed(older['name'])
+                    if len(matching_files) > 1:
+                        print(f'First watch run: {len(matching_files) - 1} older video(s) listed as handled in {processed_path}')
+                else:
+                    # Everything not handled yet, oldest first.
+                    files_to_download = [item for item in reversed(matching_files) if item['name'] not in processed]
+                    if not files_to_download:
+                        return False
+            else:
+                files_to_download = [matching_files[0]] if not args.all else matching_files
 
             total_size = sum(item["size"] for item in files_to_download)
             if args.all and len(files_to_download) > 1:
@@ -355,6 +409,7 @@ def main():
                         print(f'No corresponding remote thumbnail found for base name {video_base_name} to delete.\n')
 
                 if short_file_skipped:
+                    mark_processed(item['name'])
                     continue
 
                 streamable_filename = None
@@ -364,31 +419,8 @@ def main():
                     scale_filter = ',scale=1920:1080' if args.upscale else ''
                     streamable_filename = os.path.splitext(local_filename)[0] + '_streamable.mp4'
                     try:
-                        original_fps = float(subprocess.check_output([
-                            'ffprobe', '-v', 'error',
-                            '-select_streams', 'v:0',
-                            '-count_packets',
-                            '-show_entries', 'stream=r_frame_rate',
-                            '-of', 'csv=p=0',
-                            local_filename
-                        ], text=True).strip().split('/')[0])
-                        target_fps = max(1, original_fps * args.speed)
-                        if args.no_gpu:
-                            ffmpeg_cmd = [
-                                'ffmpeg', '-y', '-i', local_filename,
-                                '-vf', f'fps={target_fps}{scale_filter}',
-                                '-c:v', 'libx265', '-preset', 'slow', '-b:v', '5M',
-                                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                                streamable_filename
-                            ]
-                        else:
-                            ffmpeg_cmd = [
-                                'ffmpeg', '-y', '-hwaccel', 'cuda', '-i', local_filename,
-                                '-vf', f'fps={target_fps}{scale_filter}',
-                                '-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-b:v', '5M',
-                                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                                streamable_filename
-                            ]
+                        ffmpeg_cmd = build_ffmpeg_cmd(local_filename, streamable_filename, speed=args.speed,
+                                                      scale_filter=scale_filter, h265=args.h265, gpu=args.gpu)
                         print(f'Running ffmpeg to create streamable: {streamable_filename}')
                         subprocess.run(ffmpeg_cmd, check=True)
                         print(f'Streamable file created: {streamable_filename}')
@@ -398,6 +430,7 @@ def main():
                             print(f'WARNING: Streamable file {streamable_filename} ({file_size / (1024*1024):.2f}MB) is too large for Telegram (limit ~49MB).')
                             print(f'Skipping upload for this file. Both {streamable_filename} and original {local_filename} will be kept for manual handling.')
                             streamable_filename = None
+                            upload_filename = None  # The original is bigger still: don't try that either
                         else:
                             upload_filename = streamable_filename
                     except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as e:
@@ -408,6 +441,7 @@ def main():
                         streamable_filename = None
 
                 # Attempt Telegram upload
+                upload_success = None  # None: no upload attempted or Telegram not configured
                 if upload_filename:
                     caption = extract_datetime_from_filename(os.path.basename(local_filename))
                     try:
@@ -427,6 +461,10 @@ def main():
                             except Exception as e:
                                 print(f"Error during cleanup: {e}")
                         print(f'Uploaded and cleaned up: {upload_filename}')
+
+                # Only a failed Telegram upload is retried on the next watch pass.
+                if upload_success is not False:
+                    mark_processed(item['name'])
 
             if total_pbar:
                 total_pbar.close()
@@ -458,9 +496,8 @@ def main():
     if args.watch:
         print('Entering watch mode. Checking for new files every 60 seconds...')
         while True:
-            processed_files = asyncio.run(download_and_process())
-            if not processed_files:
-                time.sleep(60)
+            asyncio.run(download_and_process())
+            time.sleep(60)
     else:
         try:
             asyncio.run(download_and_process())
