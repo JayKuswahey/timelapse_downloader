@@ -6,6 +6,9 @@
 
 A Python tool to automate downloading, upscaling, and making streamable timelapse videos from a Bambu 3D printer via FTPS.
 
+> [!NOTE]
+> Only tested on a Bambu Lab **P1S** with firmware **01.07**, in **LAN mode**. Other models, firmware versions or cloud mode may work, but haven't been tested.
+
 ---
 
 ## Features
