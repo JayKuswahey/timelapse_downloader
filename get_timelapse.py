@@ -243,7 +243,7 @@ def main():
             if os.path.exists(streamable_filename):
                 os.remove(streamable_filename)
             
-            sys.exit(0 if tg_success else 1)
+            sys.exit(1 if tg_success is False else 0)
         
         except subprocess.CalledProcessError as e:
             print(f'Test mode failed: {e}')
