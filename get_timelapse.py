@@ -29,6 +29,7 @@ _STATE = {
     "last_success": None,  # ISO timestamp of last cycle without errors
     "last_error": None,    # last error message
     "current_file": None,  # name of file currently being processed
+    "current_printer": None,  # name of the printer being checked (multi-printer configs)
 }
 
 
@@ -87,11 +88,42 @@ def check_ffmpeg_dependencies():
     
     print(f"Dependencies found:\n- ffmpeg: {ffmpeg_path}\n- ffprobe: {ffprobe_path}")
 
+def load_printers(config):
+    """Read the printers from config.json.
+
+    New format: a "printers" list of {"name", "printer_ip", "access_code"}. Each printer gets
+    its own output subfolder named after it, because every Bambu printer names its videos
+    video_YYYY-MM-DD_HH-MM-SS, so two printers can produce the same file name.
+    Old format: top-level "printer_ip" and "access_code". That is one printer without a name,
+    which keeps using the output folder itself, so an existing .processed stays valid.
+    Exits with a message when the config is invalid.
+    """
+    if 'printers' in config:
+        entries = config['printers']
+        if not isinstance(entries, list) or not entries:
+            sys.exit('config.json: "printers" must be a list with at least one printer')
+        printers, seen = [], set()
+        for number, entry in enumerate(entries, 1):
+            if not isinstance(entry, dict) or not entry.get('printer_ip') or not entry.get('access_code'):
+                sys.exit(f'config.json: printer {number} needs "printer_ip" and "access_code"')
+            name = str(entry.get('name') or f'printer{number}')
+            if not re.fullmatch(r'[A-Za-z0-9._-]+', name) or name in ('.', '..'):
+                sys.exit(f'config.json: printer name "{name}" may only contain letters, digits, ".", "_" and "-"')
+            if name.lower() in seen:  # Case-insensitive: folder names on macOS and Windows are too
+                sys.exit(f'config.json: printer name "{name}" is used more than once')
+            seen.add(name.lower())
+            printers.append({'name': name, 'printer_ip': entry['printer_ip'],
+                             'access_code': str(entry['access_code']), 'subdir': name})
+        return printers
+    if config.get('printer_ip') and config.get('access_code'):
+        return [{'name': None, 'printer_ip': config['printer_ip'],
+                 'access_code': str(config['access_code']), 'subdir': ''}]
+    sys.exit('config.json: add a "printers" list, or "printer_ip" and "access_code"')
+
 CONFIG_PATH = os.path.join(os.path.dirname(__file__), 'config.json')
 with open(CONFIG_PATH, 'r') as f:
     config = json.load(f)
-PRINTER_IP = config.get('printer_ip')
-ACCESS_CODE = config.get('access_code')
+PRINTERS = load_printers(config)
 
 # Check FFmpeg dependencies on script launch
 check_ffmpeg_dependencies()
@@ -309,47 +341,52 @@ def main():
             print(f'Test mode failed: {e}')
             sys.exit(1)
 
-    out_dir = args.out
-    os.makedirs(out_dir, exist_ok=True)
-
-    # Watch mode keeps a list of handled videos, so a video that stays on the printer
-    # (--do-not-delete) is not processed again, also after a restart. One-off runs
+    # Watch mode keeps a list of handled videos per printer, so a video that stays on the
+    # printer (--do-not-delete) is not processed again, also after a restart. One-off runs
     # neither read nor write it, so a test run can fetch the same video again.
-    processed_path = os.path.join(out_dir, '.processed')
-
-    def load_processed():
+    def load_processed(processed_path):
         if not os.path.exists(processed_path):
             return None
         with open(processed_path, 'r') as f:
             return {line.strip() for line in f if line.strip()}
 
-    def mark_processed(name):
+    def mark_processed(processed_path, name):
         if not args.watch:
             return
         with open(processed_path, 'a') as f:
             f.write(name + '\n')
 
-    async def download_and_process():
-        _set_state(state="working", last_error=None)
+    async def download_and_process(printer):
+        """Check one printer and handle its videos. Returns an error message, or None.
+
+        A failed download or Telegram upload doesn't stop the other videos: the error is
+        collected and returned at the end, so the status endpoint reports the pass as failed.
+        """
+        name = printer['name']
+        label = f'[{name}] ' if name else ''
+        errors = []
+        out_dir = os.path.join(args.out, printer['subdir']) if printer['subdir'] else args.out
+        processed_path = os.path.join(out_dir, '.processed')
         ftp = None
         try:
+            os.makedirs(out_dir, exist_ok=True)
+            _set_state(current_printer=name, current_file=None)
+
             ftp = ImplicitFTP_TLS()
             ftp.set_pasv(True)
-            print('Connecting...')
+            print(f'{label}Connecting to {printer["printer_ip"]}...')
             try:
-                ftp.connect(host=PRINTER_IP, port=990, timeout=15, source_address=None)
-                ftp.login('bblp', ACCESS_CODE)
+                ftp.connect(host=printer['printer_ip'], port=990, timeout=15, source_address=None)
+                ftp.login('bblp', printer['access_code'])
                 ftp.prot_p()
             except OSError as e:
-                msg = f"Network error during FTP connection: {e}"
+                msg = f"{label}Network error during FTP connection: {e}"
                 print(msg)
-                _set_state(state="error", last_error=msg, last_check=_now_iso())
-                return False
+                return msg
             except all_errors as ex:
-                msg = f"FTP error during connection: {ex}"
+                msg = f"{label}FTP error during connection: {ex}"
                 print(msg)
-                _set_state(state="error", last_error=msg, last_check=_now_iso())
-                return False
+                return msg
 
             tldirlist = []
             tltndirlist = []
@@ -361,36 +398,33 @@ def main():
                 ftp.retrlines('LIST', tltndirlist.append)
                 tltndirlist = [parse_ftp_listing(line) for line in tltndirlist if parse_ftp_listing(line)]
             except all_errors as ex:
-                msg = f"FTP error during directory listing: {ex}"
+                msg = f"{label}FTP error during directory listing: {ex}"
                 print(msg)
-                _set_state(state="error", last_error=msg, last_check=_now_iso())
-                return False
+                return msg
 
             tldirlist_dict = {get_base_name(item['name']): item for item in tldirlist}
             tltndirlist_set = {get_base_name(item['name']) for item in tltndirlist}
             matching_files = [tldirlist_dict[base_name] for base_name in tldirlist_dict if base_name in tltndirlist_set]
 
             if not matching_files:
-                print('No matching files found.')
-                _set_state(state="idle", current_file=None, last_check=_now_iso(), last_success=_now_iso())
-                return False
+                print(f'{label}No matching files found.')
+                return None
 
             matching_files.sort(key=lambda x: parse_date(x) or datetime.min, reverse=True)
             if args.watch:
-                processed = load_processed()
+                processed = load_processed(processed_path)
                 if processed is None:
                     # First start: handle only the newest video, list the older ones as done.
                     files_to_download = [matching_files[0]]
                     for older in matching_files[1:]:
-                        mark_processed(older['name'])
+                        mark_processed(processed_path, older['name'])
                     if len(matching_files) > 1:
-                        print(f'First watch run: {len(matching_files) - 1} older video(s) listed as handled in {processed_path}')
+                        print(f'{label}First watch run: {len(matching_files) - 1} older video(s) listed as handled in {processed_path}')
                 else:
                     # Everything not handled yet, oldest first.
                     files_to_download = [item for item in reversed(matching_files) if item['name'] not in processed]
                     if not files_to_download:
-                        _set_state(state="idle", current_file=None, last_check=_now_iso(), last_success=_now_iso())
-                        return False
+                        return None
             else:
                 files_to_download = [matching_files[0]] if not args.all else matching_files
 
@@ -431,7 +465,7 @@ def main():
                     print(f'Failed to delete remote thumbnail {thumbnail_ftp_path}: {e}\n')
 
             for item in files_to_download:
-                print(f'Processing: {item["name"]}')
+                print(f'{label}Processing: {item["name"]}')
                 _set_state(current_file=item["name"])
                 local_filename = os.path.join(out_dir, item["name"])
                 file_size = item["size"]
@@ -446,11 +480,15 @@ def main():
                             try:
                                 ftp.retrbinary(f'RETR /timelapse/{item["name"]}', callback)
                             except all_errors as ex:
-                                print(f"FTP error during file download: {ex}")
+                                msg = f"{label}FTP error during download of {item['name']}: {ex}"
+                                print(msg)
+                                errors.append(msg)
                                 continue
                     print(f'File downloaded: {local_filename}')
                 except Exception as e:
-                    print(f"Error writing file {local_filename}: {e}")
+                    msg = f"{label}Error writing file {local_filename}: {e}"
+                    print(msg)
+                    errors.append(msg)
                     continue
 
                 # Check video duration before any processing
@@ -464,7 +502,7 @@ def main():
                     print(f"Skipping processing: {local_filename} is too short ({duration:.2f}s)")
                     print(f'Local file retained: {local_filename}')
                     delete_remote(item)
-                    mark_processed(item['name'])
+                    mark_processed(processed_path, item['name'])
                     continue
 
                 streamable_filename = None
@@ -508,6 +546,8 @@ def main():
                 upload_success = None  # None: no upload attempted or Telegram not configured
                 if upload_filename:
                     caption = extract_datetime_from_filename(os.path.basename(local_filename))
+                    if name:
+                        caption = f'{name} · {caption}'
                     try:
                         upload_success = await try_telegram_upload(config, upload_filename, caption=caption)
                     except Exception as e:
@@ -529,21 +569,20 @@ def main():
                 # Only a failed Telegram upload is retried: the video stays on the printer
                 # and off the watch list, so the next watch pass (or run) finds it again.
                 if upload_success is False:
-                    print(f'Upload failed: remote file kept for a retry: /timelapse/{item["name"]}')
+                    msg = f'{label}Telegram upload failed for {item["name"]}; remote file kept for a retry'
+                    print(msg)
+                    errors.append(msg)
                 else:
-                    mark_processed(item['name'])
+                    mark_processed(processed_path, item['name'])
                     delete_remote(item)
 
             if total_pbar:
                 total_pbar.close()
 
-            _set_state(state="idle", current_file=None, last_check=_now_iso(), last_success=_now_iso())
-
         except Exception as ex:
-            msg = f"General error in download_and_process: {ex}"
+            msg = f"{label}General error in download_and_process: {ex}"
             print(msg)
-            _set_state(state="error", current_file=None, last_error=msg, last_check=_now_iso())
-            return False
+            return '; '.join(errors + [msg])
         finally:
             if ftp is not None:
                 try:
@@ -563,16 +602,34 @@ def main():
                         pass
                     except Exception:
                         pass
-        return True
+        return '; '.join(errors) or None
 
+    async def check_all_printers():
+        """One pass over all printers, one after another. A printer that fails is logged and
+        skipped; the others are still checked. The status reports an error if any printer failed."""
+        _set_state(state="working", last_error=None)
+        errors = []
+        for printer in PRINTERS:
+            error = await download_and_process(printer)
+            if error:
+                errors.append(error)
+        if errors:
+            _set_state(state="error", current_file=None, current_printer=None,
+                       last_error='; '.join(errors), last_check=_now_iso())
+        else:
+            _set_state(state="idle", current_file=None, current_printer=None,
+                       last_check=_now_iso(), last_success=_now_iso())
+
+    if len(PRINTERS) > 1:
+        print(f'Printers: {", ".join(p["name"] for p in PRINTERS)}')
     if args.watch:
         print('Entering watch mode. Checking for new files every 60 seconds...')
         while True:
-            asyncio.run(download_and_process())
+            asyncio.run(check_all_printers())
             time.sleep(60)
     else:
         try:
-            asyncio.run(download_and_process())
+            asyncio.run(check_all_printers())
         except Exception as e:
             print(f"Error occurred: {e}")
 
