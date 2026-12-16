@@ -120,8 +120,8 @@ def get_video_duration(filename):
 def positive_float(value):
     """argparse type: a float above 0."""
     number = float(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError(f'must be above 0, got {value}')
+    if not 0 < number < float('inf'):
+        raise argparse.ArgumentTypeError(f'must be a finite number above 0, got {value}')
     return number
 
 def build_ffmpeg_cmd(input_file, output_file, speed=1.0, scale_filter='', h265=False, gpu=False):
