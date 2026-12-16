@@ -65,9 +65,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
 
 def _start_status_server(port):
-    server = HTTPServer(("0.0.0.0", port), _StatusHandler)
+    # Local only: the endpoint is not reachable from the network.
+    server = HTTPServer(("127.0.0.1", port), _StatusHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Status server listening on :{port}")
+    print(f"Status server listening on http://127.0.0.1:{port}")
 
 
 def check_ffmpeg_dependencies():
@@ -388,6 +389,7 @@ def main():
                     # Everything not handled yet, oldest first.
                     files_to_download = [item for item in reversed(matching_files) if item['name'] not in processed]
                     if not files_to_download:
+                        _set_state(state="idle", current_file=None, last_check=_now_iso(), last_success=_now_iso())
                         return False
             else:
                 files_to_download = [matching_files[0]] if not args.all else matching_files
@@ -431,7 +433,6 @@ def main():
             for item in files_to_download:
                 print(f'Processing: {item["name"]}')
                 _set_state(current_file=item["name"])
-                should_delete_remote_file = True
                 local_filename = os.path.join(out_dir, item["name"])
                 file_size = item["size"]
                 try:
@@ -491,9 +492,9 @@ def main():
                         file_size = os.path.getsize(streamable_filename)
                         if file_size > max_telegram_size:
                             print(f'WARNING: Streamable file {streamable_filename} ({file_size / (1024*1024):.2f}MB) is too large for Telegram (limit ~49MB).')
-                            print(f'Skipping upload for this file. Both {streamable_filename} and original {local_filename} will be kept for manual handling.')
+                            print(f'Skipping upload for this file. {streamable_filename} is kept for manual handling.')
                             streamable_filename = None
-                            upload_filename = None  # The original is bigger still: don't try that either
+                            upload_filename = None  # Don't fall back to the original: bigger still, and already deleted
                         else:
                             upload_filename = streamable_filename
                     except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as e:

@@ -14,7 +14,7 @@ A Python tool to automate downloading, upscaling, and making streamable timelaps
 - **Flexible Selection:** Download the latest or all available timelapse videos.
 - **Watch Mode:** Continuously checks for new videos every 60 seconds and downloads them automatically.
 - **Automatic Conversion:** By default, slows the video down to half speed (keeping every frame) and re-encodes it to a streamable H.264 MP4 on the CPU, which plays on practically every device. Use `--h265` for H.265/HEVC, `--gpu` for NVIDIA GPU encoding and `--upscale` for 1080p.
-- **Clean-Up:** Deletes the video from the printer once it's fully handled (downloaded, converted and uploaded; unless `--do-not-delete`), and local files after a successful Telegram upload (unless `--keep-after-upload`). After a failed upload, the video stays on the printer so it can be retried.
+- **Clean-Up:** Deletes the video from the printer once it's fully handled (downloaded, converted and uploaded; unless `--do-not-delete`), deletes the downloaded original once it's converted, and deletes the converted file after a successful Telegram upload (unless `--keep-after-upload`). After a failed upload, the video stays on the printer so it can be retried.
 - **Configurable:** Printer credentials are stored in a config file, not in the script.
 - **Organized Output:** Stores videos in a `timelapse` subfolder by default.
 
@@ -117,7 +117,8 @@ python3 get_timelapse.py [options]
   where `state` is `starting | idle | working | error`. HTTP status is
   **200** normally and **503** when the last cycle errored, so a plain
   status-code monitor is sufficient (no JSON parsing required). Off by
-  default.
+  default. Listens on `127.0.0.1` only, so the monitor has to run on the
+  same machine.
 
 ### Example Commands
 
@@ -174,7 +175,7 @@ ffmpeg -y -i input.avi -vf setpts=<1 / speed>*PTS,scale=out_range=tv,format=yuv4
 
 `--h265` uses `libx265 -crf 28` and adds `-tag:v hvc1` for Apple devices. `--gpu` uses `-hwaccel cuda` with `h264_nvenc` (or `hevc_nvenc`) at `-rc vbr -cq 23` (28 for H.265). Lower CRF/CQ numbers give better quality and bigger files.
 
-The original and the converted file are deleted after a successful Telegram upload, unless you use `--keep-after-upload`. Without Telegram, both are kept.
+The downloaded original is deleted as soon as the conversion succeeds. The converted file is deleted after a successful Telegram upload, unless you use `--keep-after-upload`; without Telegram, it's kept. If the conversion fails, the original is kept (and uploaded instead, if Telegram is set up).
 
 ### Hardware encoding: NVIDIA only
 
