@@ -1,2 +1,2 @@
-tqdm
-python-telegram-bot>=13.0
+tqdm>=4.70.2
+python-telegram-bot>=22.8

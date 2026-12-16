@@ -65,9 +65,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
 
 def _start_status_server(port):
-    server = HTTPServer(("0.0.0.0", port), _StatusHandler)
+    # Local only: the endpoint is not reachable from the network.
+    server = HTTPServer(("127.0.0.1", port), _StatusHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"Status server listening on :{port}")
+    print(f"Status server listening on http://127.0.0.1:{port}")
 
 
 def check_ffmpeg_dependencies():
@@ -172,12 +173,55 @@ def get_video_duration(filename):
         print(f"Could not determine video duration for {filename}: {e}")
         return 999.0
 
+def positive_float(value):
+    """argparse type: a float above 0."""
+    number = float(value)
+    if not 0 < number < float('inf'):
+        raise argparse.ArgumentTypeError(f'must be a finite number above 0, got {value}')
+    return number
+
+def build_ffmpeg_cmd(input_file, output_file, speed=1.0, scale_filter='', h265=False, gpu=False):
+    """Build the ffmpeg command for the streamable MP4.
+
+    speed is the playback speed: 0.5 plays at half speed (twice as long), 2.0 at double speed.
+    It stretches the timestamps (setpts) and keeps every frame, so motion stays smooth.
+    Defaults: H.264 (libx264) on the CPU, which plays on practically every device.
+    h265=True switches to H.265/HEVC (smaller files, patchier playback support).
+    gpu=True uses NVIDIA NVENC with CUDA decoding instead of the CPU encoder.
+    Quality-based rate control (CRF / CQ) is used instead of a fixed bitrate.
+    """
+    cmd = ['ffmpeg', '-y']
+    if gpu:
+        cmd += ['-hwaccel', 'cuda']
+    # The printer records full-range MJPEG (yuvj420p); convert to standard TV-range yuv420p,
+    # the colour format every player supports.
+    cmd += ['-i', input_file, '-vf', f'setpts={1 / speed:g}*PTS{scale_filter},scale=out_range=tv,format=yuv420p']
+
+    if h265:
+        if gpu:
+            cmd += ['-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-rc', 'vbr', '-cq', '28', '-b:v', '0']
+        else:
+            cmd += ['-c:v', 'libx265', '-preset', 'slow', '-crf', '28']
+        cmd += ['-tag:v', 'hvc1']  # Needed for playback on Apple devices
+    else:
+        if gpu:
+            cmd += ['-c:v', 'h264_nvenc', '-preset', 'p7', '-tune', 'hq', '-rc', 'vbr', '-cq', '23', '-b:v', '0']
+        else:
+            cmd += ['-c:v', 'libx264', '-preset', 'slow', '-crf', '23']
+
+    cmd += [
+        '-movflags', '+faststart',    # Index at the start, so playback starts while loading
+        '-video_track_timescale', '90000',
+        output_file
+    ]
+    return cmd
+
 async def try_telegram_upload(config, file_path, caption=None):
     bot_token = config.get('telegram_bot_token')
     channel_id = config.get('telegram_channel_id')
     if not bot_token or not channel_id:
         print("Telegram upload skipped: Missing bot token or channel ID")
-        return False
+        return None  # Not configured: skipped, not failed
     
     # Validate file exists and is not empty
     if not os.path.exists(file_path):
@@ -189,9 +233,9 @@ async def try_telegram_upload(config, file_path, caption=None):
         return False
     
     try:
-        bot = Bot(token=bot_token)
-        with open(file_path, 'rb') as vid:
-            await bot.send_video(chat_id=channel_id, video=vid, supports_streaming=True, caption=caption)
+        async with Bot(token=bot_token) as bot:
+            with open(file_path, 'rb') as vid:
+                await bot.send_video(chat_id=channel_id, video=vid, supports_streaming=True, caption=caption)
         print(f'Successfully uploaded to Telegram: {channel_id}')
         return True
     except TelegramError as e:
@@ -207,14 +251,19 @@ def main():
     default_timelapse_dir = os.path.join(os.path.dirname(__file__), 'timelapse')
     parser.add_argument('--out', default=default_timelapse_dir, help='Output folder to save videos (default: ./timelapse)')
     parser.add_argument('--watch', action='store_true', help='Continuously check every 60s and download new files')
-    parser.add_argument('--no-make-streamable', action='store_true', help='Do NOT use ffmpeg+NVIDIA to upscale to 1080p and make streamable (default is ON)')
-    parser.add_argument('--upscale', action='store_true', help='Upscale to 1080p when creating streamable file (uses GPU if available). Off by default.')
+    parser.add_argument('--no-make-streamable', action='store_true', help='Do NOT re-encode with ffmpeg into a streamable MP4 (default is ON)')
+    parser.add_argument('--upscale', action='store_true', help='Upscale to 1080p when creating streamable file. Off by default.')
     parser.add_argument('--keep-after-upload', action='store_true', help='Keep streamable file after Telegram upload (default: delete after upload)')
-    parser.add_argument('--no-gpu', action='store_true', help='Force CPU-only processing (no NVIDIA GPU required)')
-    parser.add_argument('--speed', type=float, default=0.3, help='Adjust video speed (e.g., 0.5 for half speed, 2.0 for double speed). Default is 0.3 (slower speed).')
+    parser.add_argument('--h265', action='store_true', help='Encode as H.265/HEVC instead of H.264 (smaller files, but not every player supports it)')
+    parser.add_argument('--gpu', action='store_true', help='Encode on an NVIDIA GPU (NVENC + CUDA) instead of the CPU (default: CPU)')
+    # Old flag, kept so existing commands keep working: CPU is the default now.
+    parser.add_argument('--no-gpu', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--speed', type=positive_float, default=0.5, help='Playback speed of the converted video, keeping every frame (e.g. 0.5 for half speed, 2.0 for double speed). Default is 0.5.')
     parser.add_argument('--test', action='store_true', help='Run test mode: process and upload test_video.avi')
     parser.add_argument('--status-port', type=int, default=None, help='Expose an HTTP status endpoint on this port (returns JSON; 200 normally, 503 on error). Useful with --watch for external monitoring (Uptime Kuma, etc.).')
     args = parser.parse_args()
+    if args.gpu and args.no_gpu:
+        parser.error('--gpu and --no-gpu cannot be used together')
 
     if args.status_port:
         _start_status_server(args.status_port)
@@ -238,36 +287,10 @@ def main():
         # Process video
         streamable_filename = os.path.splitext(test_video)[0] + '_streamable.mp4'
         
-        # Calculate original FPS
-        original_fps = float(subprocess.check_output([
-            'ffprobe', '-v', 'error', 
-            '-select_streams', 'v:0', 
-            '-count_packets', 
-            '-show_entries', 'stream=r_frame_rate', 
-            '-of', 'csv=p=0', 
-            test_video
-        ], text=True).strip().split('/')[0])
-        
-        # Adjust frame selection to maintain video quality while reducing frame count
-        target_fps = max(1, original_fps * args.speed)
-        
-        if args.no_gpu:
-            ffmpeg_cmd = [
-                'ffmpeg', '-y', '-i', test_video,
-                '-vf', f'fps={target_fps},scale=1920:1080',
-                '-c:v', 'libx265', '-preset', 'slow', '-b:v', '5M',
-                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                streamable_filename
-            ]
-        else:
-            ffmpeg_cmd = [
-                'ffmpeg', '-y', '-hwaccel', 'cuda', '-i', test_video,
-                '-vf', f'fps={target_fps}',
-                '-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-b:v', '5M',
-                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                streamable_filename
-            ]
-        
+        scale_filter = ',scale=1920:1080' if args.upscale else ''
+        ffmpeg_cmd = build_ffmpeg_cmd(test_video, streamable_filename, speed=args.speed,
+                                      scale_filter=scale_filter, h265=args.h265, gpu=args.gpu)
+
         try:
             subprocess.run(ffmpeg_cmd, check=True)
             print(f'Created streamable video at {streamable_filename} (speed: {args.speed}x)')
@@ -280,7 +303,7 @@ def main():
             if os.path.exists(streamable_filename):
                 os.remove(streamable_filename)
             
-            sys.exit(0 if tg_success else 1)
+            sys.exit(1 if tg_success is False else 0)
         
         except subprocess.CalledProcessError as e:
             print(f'Test mode failed: {e}')
@@ -288,6 +311,23 @@ def main():
 
     out_dir = args.out
     os.makedirs(out_dir, exist_ok=True)
+
+    # Watch mode keeps a list of handled videos, so a video that stays on the printer
+    # (--do-not-delete) is not processed again, also after a restart. One-off runs
+    # neither read nor write it, so a test run can fetch the same video again.
+    processed_path = os.path.join(out_dir, '.processed')
+
+    def load_processed():
+        if not os.path.exists(processed_path):
+            return None
+        with open(processed_path, 'r') as f:
+            return {line.strip() for line in f if line.strip()}
+
+    def mark_processed(name):
+        if not args.watch:
+            return
+        with open(processed_path, 'a') as f:
+            f.write(name + '\n')
 
     async def download_and_process():
         _set_state(state="working", last_error=None)
@@ -336,7 +376,23 @@ def main():
                 return False
 
             matching_files.sort(key=lambda x: parse_date(x) or datetime.min, reverse=True)
-            files_to_download = [matching_files[0]] if not args.all else matching_files
+            if args.watch:
+                processed = load_processed()
+                if processed is None:
+                    # First start: handle only the newest video, list the older ones as done.
+                    files_to_download = [matching_files[0]]
+                    for older in matching_files[1:]:
+                        mark_processed(older['name'])
+                    if len(matching_files) > 1:
+                        print(f'First watch run: {len(matching_files) - 1} older video(s) listed as handled in {processed_path}')
+                else:
+                    # Everything not handled yet, oldest first.
+                    files_to_download = [item for item in reversed(matching_files) if item['name'] not in processed]
+                    if not files_to_download:
+                        _set_state(state="idle", current_file=None, last_check=_now_iso(), last_success=_now_iso())
+                        return False
+            else:
+                files_to_download = [matching_files[0]] if not args.all else matching_files
 
             total_size = sum(item["size"] for item in files_to_download)
             if args.all and len(files_to_download) > 1:
@@ -344,10 +400,39 @@ def main():
             else:
                 total_pbar = None
 
+            def delete_remote(item):
+                """Delete a handled video and its thumbnail from the printer, unless --do-not-delete.
+
+                Called only once the video is fully handled, so a failed upload can be retried.
+                Errors (for example a connection the printer closed during a long encode) are
+                logged and otherwise ignored.
+                """
+                video_file_ftp_path = f'/timelapse/{item["name"]}'
+                if args.do_not_delete:
+                    print(f'Remote file retained: {video_file_ftp_path}')
+                    return
+                try:
+                    ftp.delete(video_file_ftp_path)
+                    print(f'Remote file deleted: {video_file_ftp_path}')
+                except all_errors as e:
+                    print(f'Failed to delete remote file {video_file_ftp_path}: {e}\n')
+                    return
+
+                video_base_name = get_base_name(item['name'])
+                thumbnail_names = [tn['name'] for tn in tltndirlist if get_base_name(tn['name']) == video_base_name]
+                if not thumbnail_names:
+                    print(f'No corresponding remote thumbnail found for base name {video_base_name} to delete.\n')
+                    return
+                thumbnail_ftp_path = f'/timelapse/thumbnail/{thumbnail_names[0]}'
+                try:
+                    ftp.delete(thumbnail_ftp_path)
+                    print(f'Remote thumbnail deleted: {thumbnail_ftp_path}\n')
+                except all_errors as e:
+                    print(f'Failed to delete remote thumbnail {thumbnail_ftp_path}: {e}\n')
+
             for item in files_to_download:
                 print(f'Processing: {item["name"]}')
                 _set_state(current_file=item["name"])
-                should_delete_remote_file = True
                 local_filename = os.path.join(out_dir, item["name"])
                 file_size = item["size"]
                 try:
@@ -378,51 +463,8 @@ def main():
                 if duration < 1.0:
                     print(f"Skipping processing: {local_filename} is too short ({duration:.2f}s)")
                     print(f'Local file retained: {local_filename}')
-                    should_delete_remote_file = True
-                    upload_filename = None
-                    short_file_skipped = True
-                else:
-                    short_file_skipped = False
-
-                video_file_ftp_path = f'/timelapse/{item["name"]}'
-                
-                # Delete remote files by default; use --do-not-delete to prevent deletion.
-                if args.do_not_delete:
-                    deleted_video_successfully = False
-                    should_delete_remote_file = False
-                    
-                # Attempt to delete remote file if conditions are met
-                if should_delete_remote_file:
-                    try:
-                        ftp.delete(video_file_ftp_path)
-                        print(f'Remote file deleted: {video_file_ftp_path}')
-                        deleted_video_successfully = True
-                    except all_errors as e:
-                        print(f'Failed to delete remote file {video_file_ftp_path}: {e}\n')
-                        deleted_video_successfully = False
-                else:
-                    print(f'Remote file retained: {video_file_ftp_path}')
-                    deleted_video_successfully = False
-
-                if deleted_video_successfully:
-                    video_base_name = get_base_name(item['name'])
-                    thumbnail_to_delete_full_name = None
-                    for tn_item_detail in tltndirlist:
-                        if get_base_name(tn_item_detail['name']) == video_base_name:
-                            thumbnail_to_delete_full_name = tn_item_detail['name']
-                            break
-                    
-                    if thumbnail_to_delete_full_name:
-                        thumbnail_ftp_path = f'/timelapse/thumbnail/{thumbnail_to_delete_full_name}'
-                        try:
-                            ftp.delete(thumbnail_ftp_path)
-                            print(f'Remote thumbnail deleted: {thumbnail_ftp_path}\n')
-                        except all_errors as e:
-                            print(f'Failed to delete remote thumbnail {thumbnail_ftp_path}: {e}\n')
-                    else:
-                        print(f'No corresponding remote thumbnail found for base name {video_base_name} to delete.\n')
-
-                if short_file_skipped:
+                    delete_remote(item)
+                    mark_processed(item['name'])
                     continue
 
                 streamable_filename = None
@@ -432,31 +474,8 @@ def main():
                     scale_filter = ',scale=1920:1080' if args.upscale else ''
                     streamable_filename = os.path.splitext(local_filename)[0] + '_streamable.mp4'
                     try:
-                        original_fps = float(subprocess.check_output([
-                            'ffprobe', '-v', 'error',
-                            '-select_streams', 'v:0',
-                            '-count_packets',
-                            '-show_entries', 'stream=r_frame_rate',
-                            '-of', 'csv=p=0',
-                            local_filename
-                        ], text=True).strip().split('/')[0])
-                        target_fps = max(1, original_fps * args.speed)
-                        if args.no_gpu:
-                            ffmpeg_cmd = [
-                                'ffmpeg', '-y', '-i', local_filename,
-                                '-vf', f'fps={target_fps}{scale_filter}',
-                                '-c:v', 'libx265', '-preset', 'slow', '-b:v', '5M',
-                                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                                streamable_filename
-                            ]
-                        else:
-                            ffmpeg_cmd = [
-                                'ffmpeg', '-y', '-hwaccel', 'cuda', '-i', local_filename,
-                                '-vf', f'fps={target_fps}{scale_filter}',
-                                '-c:v', 'hevc_nvenc', '-preset', 'p7', '-tune', 'hq', '-b:v', '5M',
-                                '-tag:v', 'hvc1', '-video_track_timescale', '90000',
-                                streamable_filename
-                            ]
+                        ffmpeg_cmd = build_ffmpeg_cmd(local_filename, streamable_filename, speed=args.speed,
+                                                      scale_filter=scale_filter, h265=args.h265, gpu=args.gpu)
                         print(f'Running ffmpeg to create streamable: {streamable_filename}')
                         subprocess.run(ffmpeg_cmd, check=True)
                         print(f'Streamable file created: {streamable_filename}')
@@ -473,8 +492,9 @@ def main():
                         file_size = os.path.getsize(streamable_filename)
                         if file_size > max_telegram_size:
                             print(f'WARNING: Streamable file {streamable_filename} ({file_size / (1024*1024):.2f}MB) is too large for Telegram (limit ~49MB).')
-                            print(f'Skipping upload for this file. Both {streamable_filename} and original {local_filename} will be kept for manual handling.')
+                            print(f'Skipping upload for this file. {streamable_filename} is kept for manual handling.')
                             streamable_filename = None
+                            upload_filename = None  # Don't fall back to the original: bigger still, and already deleted
                         else:
                             upload_filename = streamable_filename
                     except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as e:
@@ -485,6 +505,7 @@ def main():
                         streamable_filename = None
 
                 # Attempt Telegram upload
+                upload_success = None  # None: no upload attempted or Telegram not configured
                 if upload_filename:
                     caption = extract_datetime_from_filename(os.path.basename(local_filename))
                     try:
@@ -504,6 +525,14 @@ def main():
                             except Exception as e:
                                 print(f"Error during cleanup: {e}")
                         print(f'Uploaded and cleaned up: {upload_filename}')
+
+                # Only a failed Telegram upload is retried: the video stays on the printer
+                # and off the watch list, so the next watch pass (or run) finds it again.
+                if upload_success is False:
+                    print(f'Upload failed: remote file kept for a retry: /timelapse/{item["name"]}')
+                else:
+                    mark_processed(item['name'])
+                    delete_remote(item)
 
             if total_pbar:
                 total_pbar.close()
@@ -539,9 +568,8 @@ def main():
     if args.watch:
         print('Entering watch mode. Checking for new files every 60 seconds...')
         while True:
-            processed_files = asyncio.run(download_and_process())
-            if not processed_files:
-                time.sleep(60)
+            asyncio.run(download_and_process())
+            time.sleep(60)
     else:
         try:
             asyncio.run(download_and_process())
