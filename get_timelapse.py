@@ -361,11 +361,12 @@ def main():
         name = printer['name']
         label = f'[{name}] ' if name else ''
         out_dir = os.path.join(args.out, printer['subdir']) if printer['subdir'] else args.out
-        os.makedirs(out_dir, exist_ok=True)
         processed_path = os.path.join(out_dir, '.processed')
-        _set_state(current_printer=name)
         ftp = None
         try:
+            os.makedirs(out_dir, exist_ok=True)
+            _set_state(current_printer=name, current_file=None)
+
             ftp = ImplicitFTP_TLS()
             ftp.set_pasv(True)
             print(f'{label}Connecting to {printer["printer_ip"]}...')
