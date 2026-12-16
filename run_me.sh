@@ -1,2 +1,1 @@
-python3 get_timelapse.py --watch
-
+python3 get_timelapse.py --watch --do-not-delete
