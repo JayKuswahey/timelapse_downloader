@@ -110,6 +110,15 @@ python3 get_timelapse.py [options]
 - `--keep-after-upload`  
   Keep the files after a successful Telegram upload.
 
+- `--status-port <port>`  
+  Expose an HTTP status endpoint on the given port. Useful with `--watch`
+  for external monitoring (Uptime Kuma, Prometheus blackbox, etc.).
+  Returns JSON `{state, last_check, last_success, last_error, current_file}`
+  where `state` is `starting | idle | working | error`. HTTP status is
+  **200** normally and **503** when the last cycle errored, so a plain
+  status-code monitor is sufficient (no JSON parsing required). Off by
+  default.
+
 ### Example Commands
 
 Download the latest timelapse and make it streamable (default):
