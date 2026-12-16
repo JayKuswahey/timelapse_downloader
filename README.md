@@ -20,6 +20,7 @@ A Python tool to automate downloading, upscaling, and making streamable timelaps
 - **Clean-Up:** Deletes the video from the printer once it's fully handled (downloaded, converted and uploaded; unless `--do-not-delete`), deletes the downloaded original once it's converted, and deletes the converted file after a successful Telegram upload (unless `--keep-after-upload`). After a failed upload, the video stays on the printer so it can be retried.
 - **Configurable:** Printer credentials are stored in a config file, not in the script.
 - **Organized Output:** Stores videos in a `timelapse` subfolder by default.
+- **Multiple Printers:** Checks any number of printers, each with its own output subfolder (see [Multiple printers](#multiple-printers)).
 
 ---
 
@@ -63,10 +64,13 @@ py get_timelapse.py --watch
    - Copy `config.json_template` to `config.json` and fill in your printer details:
      ```json
      {
-       "printer_ip": "192.168.1.123",
-       "access_code": "YOUR_ACCESS_CODE"
+       "printers": [
+         { "name": "p1s", "printer_ip": "192.168.1.123", "access_code": "YOUR_ACCESS_CODE" }
+       ]
      }
      ```
+   - For more printers, add more entries to the list (see [Multiple printers](#multiple-printers)).
+   - The older single-printer format (`"printer_ip"` and `"access_code"` at the top level) still works.
 
 3. **Ensure ffmpeg is installed** (with NVIDIA GPU support only if you want `--gpu`).
 
@@ -116,7 +120,7 @@ python3 get_timelapse.py [options]
 - `--status-port <port>`  
   Expose an HTTP status endpoint on the given port. Useful with `--watch`
   for external monitoring (Uptime Kuma, Prometheus blackbox, etc.).
-  Returns JSON `{state, last_check, last_success, last_error, current_file}`
+  Returns JSON `{state, last_check, last_success, last_error, current_file, current_printer}`
   where `state` is `starting | idle | working | error`. HTTP status is
   **200** normally and **503** when the last cycle errored, so a plain
   status-code monitor is sufficient (no JSON parsing required). Off by
@@ -165,6 +169,32 @@ python3 get_timelapse.py --h265 --gpu
 > If the Telegram upload keeps failing (for example because of a wrong bot token or channel ID), the video stays on the printer and never goes on the list. Every 60 seconds the script downloads and converts the same video again, and the log shows the failed upload each time. Fix the Telegram settings in `config.json`, or stop the script, until the upload works.
 
 Delete `.processed` to start over.
+
+---
+
+## Multiple printers
+
+List every printer in `config.json`:
+
+```json
+{
+  "printers": [
+    { "name": "p1s", "printer_ip": "192.168.1.123", "access_code": "YOUR_ACCESS_CODE" },
+    { "name": "x1c", "printer_ip": "192.168.1.124", "access_code": "OTHER_ACCESS_CODE" }
+  ],
+  "telegram_bot_token": "YOUR_BOT_TOKEN",
+  "telegram_channel_id": "@your_channel_or_chat_id"
+}
+```
+
+- **`name`** is optional (default `printer1`, `printer2`, …). It may only contain letters, digits, `.`, `_` and `-`, and must be unique (not case-sensitive).
+- **Each printer gets its own subfolder** in the output folder, for example `timelapse/p1s/`, with its own `.processed` list. Every Bambu printer names its videos `video_YYYY-MM-DD_HH-MM-SS`, so two printers can produce the same file name.
+- **Printers are checked one after another** on each pass. A printer that's off or unreachable is logged and skipped; the others are still checked. With `--status-port`, the status is `error` if any printer failed, and `last_error` names the printer.
+- **The Telegram caption starts with the printer name**, for example `p1s · Timelapse: 2026-12-16 15:19:00`.
+- **The older single-printer format** keeps using the output folder itself, without a subfolder, so an existing `.processed` stays valid. If you switch to the `printers` list, move `timelapse/.processed` into the new printer subfolder, or the first watch run starts over there.
+
+> [!NOTE]
+> Multiple printers have only been tested against simulated printers, not on real hardware.
 
 ---
 

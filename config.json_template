@@ -1,6 +1,11 @@
 {
-    "printer_ip": "192.168.1.123",
-    "access_code": "11122233",
+    "printers": [
+        {
+            "name": "p1s",
+            "printer_ip": "192.168.1.123",
+            "access_code": "11122233"
+        }
+    ],
     "telegram_bot_token": "",
     "telegram_channel_id": ""
 }
